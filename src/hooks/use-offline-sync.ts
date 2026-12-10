@@ -19,6 +19,7 @@ interface PendingInspection {
 }
 
 const PENDING_INSPECTIONS_KEY = 'pending_inspections';
+let syncInProgress = false;
 
 export const useOfflineSync = () => {
   const { toast } = useToast();
@@ -32,11 +33,14 @@ export const useOfflineSync = () => {
     try {
       const pending = localStorage.getItem(PENDING_INSPECTIONS_KEY);
       const inspections: PendingInspection[] = pending ? JSON.parse(pending) : [];
-      // Only count pending items, not synced or syncing
-      const pendingItems = inspections.filter(i => i.status === 'pending' || i.status === 'failed');
+      const pendingItems = inspections.filter(i =>
+        i.status === 'pending' || i.status === 'failed' || i.status === 'syncing'
+      );
       getLocalInspectionRecords()
         .then((records) => {
-          const localPending = records.filter((r) => r.sync_status === 'pending' || r.sync_status === 'failed');
+          const localPending = records.filter((r) =>
+            r.sync_status === 'pending' || r.sync_status === 'failed' || r.sync_status === 'syncing'
+          );
           setPendingCount(pendingItems.length + localPending.length);
         })
         .catch(() => setPendingCount(pendingItems.length));
@@ -61,20 +65,26 @@ export const useOfflineSync = () => {
       return;
     }
 
-    // Debounce: prevent sync if last attempt was less than 2 seconds ago
-    const now = Date.now();
-    if (now - lastSyncAttempt.current < 2000) {
-      return;
-    }
-    lastSyncAttempt.current = now;
+    const runSync = async () => {
+      if (syncInProgress) return;
 
-    syncingRef.current = true;
-    setIsSyncing(true);
-    
-    try {
+      // Debounce: prevent sync if last attempt was less than 2 seconds ago
+      const now = Date.now();
+      if (now - lastSyncAttempt.current < 2000) {
+        return;
+      }
+      lastSyncAttempt.current = now;
+
+      syncInProgress = true;
+      syncingRef.current = true;
+      setIsSyncing(true);
+
+      try {
       // 1) Sync emergency records stored locally while the database was unavailable
       const localRecords = await getLocalInspectionRecords();
-      const localToSync = localRecords.filter((r) => r.sync_status === 'pending' || r.sync_status === 'failed');
+      const localToSync = localRecords.filter((r) =>
+        r.sync_status === 'pending' || r.sync_status === 'failed' || r.sync_status === 'syncing'
+      );
       let localSynced = 0;
 
       for (const record of localToSync) {
@@ -89,6 +99,23 @@ export const useOfflineSync = () => {
           const photoFinal = record.photo_final_url?.startsWith('data:')
             ? await uploadPhoto(record.photo_final_url, 'final', `${record.id}:final`)
             : record.photo_final_url;
+
+          const matchingRecords = supabase
+            .from("inspection_records")
+            .select("id")
+            .eq("inspection_date", record.inspection_date)
+            .eq("photo_initial_url", photoInitial)
+            .eq("photo_during_url", photoDuring)
+            .eq("photo_final_url", photoFinal);
+          const { data: existing, error: lookupError } = record.valve_code
+            ? await matchingRecords.eq("valve_code", record.valve_code).limit(1)
+            : await matchingRecords.is("valve_code", null).limit(1);
+          if (lookupError) throw lookupError;
+          if (existing?.length) {
+            await deleteLocalInspectionRecord(record.id);
+            localSynced++;
+            continue;
+          }
 
           const { error } = await supabase.from("inspection_records").insert({
             valve_code: record.valve_code,
@@ -120,19 +147,19 @@ export const useOfflineSync = () => {
       let inspections: PendingInspection[] = pending ? JSON.parse(pending) : [];
       
       // Only sync pending or failed items
-      const toSync = inspections.filter(i => i.status === 'pending' || i.status === 'failed');
+      const toSync = inspections.filter(i =>
+        i.status === 'pending' || i.status === 'failed' || i.status === 'syncing'
+      );
       
       if (toSync.length === 0) {
         updatePendingCount();
-        syncingRef.current = false;
-        setIsSyncing(false);
         return;
       }
 
 
       // Mark items as syncing to prevent duplicate syncs
       inspections = inspections.map(i => 
-        (i.status === 'pending' || i.status === 'failed') 
+        (i.status === 'pending' || i.status === 'failed' || i.status === 'syncing')
           ? { ...i, status: 'syncing' as const }
           : i
       );
@@ -210,12 +237,27 @@ export const useOfflineSync = () => {
           variant: "destructive",
         });
       }
-    } catch (error) {
-      console.error("Erro na sincronização:", error);
-    } finally {
-      syncingRef.current = false;
-      setIsSyncing(false);
+      } catch (error) {
+        console.error("Erro na sincronização:", error);
+      } finally {
+        syncInProgress = false;
+        syncingRef.current = false;
+        setIsSyncing(false);
+      }
+    };
+
+    if ("locks" in navigator) {
+      await navigator.locks.request(
+        "valve-snap-vault-offline-sync",
+        { ifAvailable: true },
+        async (lock) => {
+          if (lock) await runSync();
+        },
+      );
+      return;
     }
+
+    await runSync();
   }, [toast, updatePendingCount]);
 
   // Update online status

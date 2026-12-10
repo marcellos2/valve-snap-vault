@@ -5,14 +5,11 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Card } from "@/components/ui/card";
 import { Save, Loader2, Copy, Check, AlertCircle, WifiOff } from "lucide-react";
-import { supabase } from "@/integrations/external-supabase/client";
 import { useToast } from "@/hooks/use-toast";
 import { useOfflineSync } from "@/hooks/use-offline-sync";
 import { uploadPhotoWithRetry } from "@/lib/upload-photo";
 import { saveInspection } from "@/lib/inspections-repo";
-import { fetchDriveImageFromText, isDriveFileReference, uploadBlobToDrive } from "@/lib/upload-to-drive";
-import { buildInspectionComposite, compositeFilename } from "@/lib/inspection-composite";
-import Tesseract from "tesseract.js";
+import { fetchDriveImageFromText, isDriveFileReference } from "@/lib/upload-to-drive";
 
 interface InspectionFormProps {
   onSaved: () => void;
@@ -29,7 +26,7 @@ interface InspectionFormProps {
 
 export const InspectionForm = ({ onSaved, editingRecord, onCancelEdit }: InspectionFormProps) => {
   const { toast } = useToast();
-  const { isOnline, savePendingInspection } = useOfflineSync();
+  const { isOnline } = useOfflineSync();
   const valveCodeRef = useRef<HTMLInputElement>(null);
   const [valveCode, setValveCode] = useState((editingRecord?.valve_code || "").toUpperCase());
   const [photoInitial, setPhotoInitial] = useState<string | null>(editingRecord?.photo_initial_url || null);
@@ -209,27 +206,11 @@ export const InspectionForm = ({ onSaved, editingRecord, onCancelEdit }: Inspect
       let photoDuringUrl: string | null = null;
       let photoFinalUrl: string | null = null;
 
-      // Preferência: montar a folha final (3 fotos em uma) e salvar no Drive.
-      let savedComposite = false;
-      if (isOnline) {
-        const record = {
-          valve_code: valveCode,
-          inspection_date: new Date().toISOString(),
-          photo_initial_url: photoInitial,
-          photo_during_url: photoDuring,
-          photo_final_url: photoFinal,
-        };
-        const blob = await buildInspectionComposite(record);
-        const url = await uploadBlobToDrive(blob, compositeFilename(record));
-        photoInitialUrl = photoDuringUrl = photoFinalUrl = url;
-        savedComposite = true;
-      }
-
-      if (!savedComposite) {
-        photoInitialUrl = await resolvePhoto(photoInitial, "initial");
-        photoDuringUrl = await resolvePhoto(photoDuring, "during");
-        photoFinalUrl = await resolvePhoto(photoFinal, "final");
-      }
+      // Keep each source photo in the editable record; the downloadable sheet
+      // is generated from these photos when the user requests it.
+      photoInitialUrl = await resolvePhoto(photoInitial, "initial");
+      photoDuringUrl = await resolvePhoto(photoDuring, "during");
+      photoFinalUrl = await resolvePhoto(photoFinal, "final");
 
       await saveInspection(
         {
